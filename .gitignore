@@ -1,3 +1,5 @@
 credentials.yaml
 __pycache__/
 *.log
+.session.yaml
+windows/logout.cmd

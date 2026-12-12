@@ -22,7 +22,11 @@ from requests.adapters import HTTPAdapter
 
 PORTAL_HOST = 'gateway.iiserb.ac.in'
 PROBE_URL = 'http://www.gstatic.com/generate_204'  # answers 204 when online
+# The portal identifies the session by source address, so this works for any session.
+GENERIC_LOGOUT_URL = f'https://{PORTAL_HOST}:1003/logout?'
 CREDENTIALS_FILE = Path(__file__).resolve().parent / 'credentials.yaml'
+# Remembers the current session's links, so a later run can keep it alive or log out.
+SESSION_FILE = Path(__file__).resolve().parent / '.session.yaml'
 
 CHECK_INTERVAL = 20        # seconds between connectivity checks
 KEEPALIVE_INTERVAL = 120   # seconds between keepalive refreshes
@@ -66,6 +70,9 @@ def make_session(interface=None):
     session = requests.Session()
     session.headers['User-Agent'] = 'Mozilla/5.0 (X11; Linux x86_64) IISERB-login-client'
     if interface:
+        if not hasattr(socket, 'SO_BINDTODEVICE'):
+            sys.exit('Choosing a network interface is only supported on Linux. '
+                     'Remove "interface" from credentials.yaml (or drop --interface).')
         adapter = InterfaceAdapter(interface)
         session.mount('http://', adapter)
         session.mount('https://', adapter)
@@ -76,7 +83,7 @@ def load_config(path):
     if not path.exists():
         sys.exit(f'{path} not found. Copy credentials.example.yaml to credentials.yaml '
                  'and fill in your username and password.')
-    if path.stat().st_mode & 0o077:
+    if os.name != 'nt' and path.stat().st_mode & 0o077:
         log(f'warning: {path} is readable by other users; run: chmod 600 {path}')
     with open(path) as handle:
         config = yaml.safe_load(handle) or {}
@@ -84,6 +91,32 @@ def load_config(path):
         sys.exit(f'{path} must contain non-empty "username" and "password" entries.')
     # str(): an unquoted all-digit password is parsed by YAML as a number
     return str(config['username']), str(config['password']), config.get('interface')
+
+
+def save_session(keepalive_url, logout_url):
+    try:
+        fd = os.open(SESSION_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as handle:
+            yaml.safe_dump({'keepalive': keepalive_url, 'logout': logout_url}, handle)
+    except OSError as exc:
+        log(f'warning: could not save the session to {SESSION_FILE}: {exc}')
+
+
+def load_session():
+    """Returns (keepalive_url, logout_url) of the last login, or (None, None)."""
+    try:
+        with open(SESSION_FILE) as handle:
+            data = yaml.safe_load(handle) or {}
+        return data.get('keepalive'), data.get('logout')
+    except (OSError, yaml.YAMLError, AttributeError):
+        return None, None
+
+
+def clear_session():
+    try:
+        SESSION_FILE.unlink()
+    except OSError:
+        pass
 
 
 def check_portal_url(url):
@@ -137,15 +170,29 @@ def login(session, login_url, username, password):
 def logout(session, logout_url):
     try:
         check_portal_url(logout_url)
-        session.get(logout_url, timeout=TIMEOUT)
-        log('logged out')
-    except (requests.RequestException, RuntimeError) as exc:
+    except RuntimeError as exc:
         log(f'logout failed: {exc}')
+        return False
+    # The portal sometimes drops the connection, so judge by the result and try twice.
+    error = None
+    for _ in range(2):
+        try:
+            session.get(logout_url, timeout=TIMEOUT)
+        except requests.RequestException as exc:
+            error = exc
+        if probe(session)[0] != 'online':
+            clear_session()
+            log('logged out')
+            return True
+        threading.Event().wait(1)  # stop_event may already be set here
+    log(f'logout failed: {error}' if error else 'logout was sent but the connection is still online')
+    return False
 
 
 def run(session, username, password, once=False):
-    keepalive_url = logout_url = None
-    since_keepalive = 0
+    # Pick up the session of an earlier run, if it is still the active one.
+    keepalive_url, logout_url = load_session()
+    since_keepalive = KEEPALIVE_INTERVAL
     retry_wait = RETRY_AFTER_REJECT
     wait_left = 0
     last_report = None
@@ -153,10 +200,17 @@ def run(session, username, password, once=False):
     while not stop_event.is_set():
         state, detail = probe(session)
 
+        if state == 'portal':
+            # The portal is asking again, so any remembered session is over.
+            keepalive_url = logout_url = None
+            clear_session()
+
         if state == 'portal' and wait_left <= 0:
             try:
                 keepalive_url, logout_url = login(session, detail, username, password)
                 since_keepalive = 0
+                if keepalive_url or logout_url:
+                    save_session(keepalive_url, logout_url)
                 state, detail = probe(session)
                 if state == 'online':
                     log('logged in successfully')
@@ -202,6 +256,7 @@ def main():
                         help='network interface to use, e.g. enp2s0 (overrides credentials.yaml)')
     parser.add_argument('--once', action='store_true', help='log in if needed, then exit')
     parser.add_argument('--status', action='store_true', help='print the current state and exit')
+    parser.add_argument('--logout', action='store_true', help='log out of the current session and exit')
     args = parser.parse_args()
 
     if args.status:
@@ -219,6 +274,12 @@ def main():
     username, password, interface = load_config(args.config)
     session = make_session(args.interface or interface)
 
+    if args.logout:
+        if probe(session)[0] != 'online':
+            log('not logged in')
+            return 0
+        return 0 if logout(session, load_session()[1] or GENERIC_LOGOUT_URL) else 1
+
     interrupted = []
 
     def handle_signal(signum, _):
@@ -231,10 +292,11 @@ def main():
     result = run(session, username, password, once=args.once)
     if args.once:
         return result
-    # Ctrl-C logs out, as before. A service stop (SIGTERM) leaves the session up.
-    if signal.SIGINT in interrupted and result:
-        log('Keyboard interrupt received. Logging out.')
-        logout(session, result)
+    # Ctrl-C (SIGINT) logs out; the systemd service is stopped the same way.
+    # A plain kill (SIGTERM) leaves the session logged in.
+    if signal.SIGINT in interrupted:
+        log('Interrupt received. Logging out.')
+        logout(session, result or GENERIC_LOGOUT_URL)
     return 0
 
 
